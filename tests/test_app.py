@@ -1,8 +1,6 @@
 import unittest
 
 from app import create_app, db
-
-
 class RenewablePlatformTests(unittest.TestCase):
     def setUp(self):
         self.app = create_app()
@@ -95,6 +93,66 @@ class RenewablePlatformTests(unittest.TestCase):
         self.assertIn(b'href="/dashboard"', response.data)
         self.assertNotIn(b'href="/register"', response.data)
         self.assertNotIn(b'href="/login"', response.data)
+
+    def test_site_registration_and_analysis_simulation(self):
+        # Register and login
+        self.client.post('/register', data={
+            'username': 'planner2',
+            'email': 'planner2@example.com',
+            'password': 'secret123',
+            'role': 'planner',
+        })
+        self.client.post('/login', data={
+            'username': 'planner2',
+            'password': 'secret123',
+        })
+        
+        # Create a project
+        self.client.post('/projects', data={
+            'name': 'Project Alpha',
+            'region': 'Oregon Coast',
+            'description': 'Coastal energy potentials',
+            'status': 'Planned',
+        })
+        
+        # Register a site for Project Alpha
+        response = self.client.post('/api/sites', json={
+            'project_id': 1,
+            'name': 'Oregon Site A',
+            'latitude': 44.5,
+            'longitude': -124.0,
+            'land_area': 12.0,
+            'land_ownership': 'Public'
+        })
+        self.assertEqual(response.status_code, 201)
+        data = response.get_json()
+        self.assertEqual(data['name'], 'Oregon Site A')
+        self.assertIn('overall_score', data)
+        self.assertIn('category', data)
+        
+        # Retrieve site details
+        site_id = data['id']
+        response = self.client.get(f'/api/sites/{site_id}')
+        self.assertEqual(response.status_code, 200)
+        details = response.get_json()
+        self.assertEqual(details['name'], 'Oregon Site A')
+        self.assertEqual(details['land_ownership'], 'Public')
+        self.assertIn('environmental', details)
+        self.assertIn('suitability', details)
+        self.assertIn('forecasts', details)
+        
+        # Recalculate suitability with custom weights
+        response = self.client.post(f'/api/recalculate-suitability/{site_id}', json={
+            'resource_weight': 50,
+            'geographic_weight': 10,
+            'infrastructure_weight': 10,
+            'environmental_weight': 10,
+            'economic_weight': 20
+        })
+        self.assertEqual(response.status_code, 200)
+        recalc = response.get_json()
+        self.assertIn('overall_score', recalc)
+        self.assertIn('category', recalc)
 
 
 if __name__ == '__main__':
