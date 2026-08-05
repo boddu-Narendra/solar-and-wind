@@ -94,6 +94,27 @@ class RenewablePlatformTests(unittest.TestCase):
         self.assertNotIn(b'href="/register"', response.data)
         self.assertNotIn(b'href="/login"', response.data)
 
+    def test_dashboard_nav_uses_defensive_switchtab_fallback(self):
+        self.client.post('/register', data={
+            'username': 'navuser',
+            'email': 'navuser@example.com',
+            'password': 'password123',
+            'role': 'planner',
+        })
+        self.client.post('/login', data={
+            'username': 'navuser',
+            'password': 'password123',
+        })
+
+        response = self.client.get('/dashboard/projects')
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertIn('Projects', html)
+        self.assertIn('id="tab-projects"', html)
+        self.assertIn('class="tab-content active"', html)
+        self.assertIn('typeof window.switchTab', html)
+        self.assertIn("window.location.href", html)
+
     def test_site_registration_and_analysis_simulation(self):
         # Register and login
         self.client.post('/register', data={
@@ -153,6 +174,176 @@ class RenewablePlatformTests(unittest.TestCase):
         recalc = response.get_json()
         self.assertIn('overall_score', recalc)
         self.assertIn('category', recalc)
+
+    def test_project_deployment_optimization(self):
+        # Register and login
+        self.client.post('/register', data={
+            'username': 'planner3',
+            'email': 'planner3@example.com',
+            'password': 'secret123',
+            'role': 'planner',
+        })
+        self.client.post('/login', data={
+            'username': 'planner3',
+            'password': 'secret123',
+        })
+        
+        # Create a project
+        self.client.post('/projects', data={
+            'name': 'Project Beta',
+            'region': 'Oregon Coast',
+            'description': 'Coastal energy potentials',
+            'status': 'Planned',
+        })
+        
+        # Register Site A
+        self.client.post('/api/sites', json={
+            'project_id': 1,
+            'name': 'Oregon Site A',
+            'latitude': 44.5,
+            'longitude': -124.0,
+            'land_area': 12.0,
+            'land_ownership': 'Public'
+        })
+        
+        # Register Site B
+        self.client.post('/api/sites', json={
+            'project_id': 1,
+            'name': 'Oregon Site B',
+            'latitude': 45.0,
+            'longitude': -123.5,
+            'land_area': 20.0,
+            'land_ownership': 'Private'
+        })
+        
+        # Call optimize endpoint
+        response = self.client.post('/api/projects/1/optimize', json={
+            'target_capacity_mw': 10.0,
+            'discount_rate': 8.0,
+            'tariff': 0.08,
+            'storage_capacity_mwh': 5.0
+        })
+        
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertIn('summary', data)
+        self.assertIn('ranked_sites', data)
+        self.assertIn('selected_sites', data)
+        self.assertIn('phases', data)
+        
+        # Verify summary details
+        summary = data['summary']
+        self.assertGreater(summary['total_capex'], 0)
+        self.assertGreater(summary['total_npv'], 0)
+        self.assertGreater(summary['avg_irr'], 0)
+        self.assertEqual(summary['target_capacity_mw'], 10.0)
+        self.assertGreaterEqual(summary['actual_capacity_mw'], 0.0)
+        self.assertEqual(summary['storage_capacity_mwh'], 5.0)
+        
+        # Verify site counts
+        self.assertEqual(len(data['ranked_sites']), 2)
+        self.assertGreater(len(data['selected_sites']), 0)
+        self.assertGreater(len(data['phases']), 0)
+
+    def test_dashboard_summary_returns_milestone_3_metrics(self):
+        self.client.post('/register', data={
+            'username': 'dashboarduser',
+            'email': 'dashboard@example.com',
+            'password': 'password123',
+            'role': 'planner',
+        })
+        self.client.post('/login', data={
+            'username': 'dashboarduser',
+            'password': 'password123',
+        })
+
+        self.client.post('/projects', data={
+            'name': 'Dashboard Project',
+            'region': 'Central Valley',
+            'description': 'Dashboard analytics demo',
+            'status': 'Planned',
+        })
+
+        self.client.post('/api/sites', json={
+            'project_id': 1,
+            'name': 'Dashboard Site',
+            'latitude': 36.0,
+            'longitude': -119.5,
+            'land_area': 18.0,
+            'land_ownership': 'Public'
+        })
+
+        response = self.client.get('/api/dashboard/summary')
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertEqual(data['project_count'], 1)
+        self.assertEqual(data['site_count'], 1)
+        self.assertIn('suitability_summary', data)
+        self.assertIn('forecast_summary', data)
+        self.assertIn('optimization_recommendations', data)
+
+    def test_dashboard_tab_and_profile_routes_render_dashboard(self):
+        self.client.post('/register', data={
+            'username': 'routinguser',
+            'email': 'routing@example.com',
+            'password': 'password123',
+            'role': 'planner',
+        })
+        self.client.post('/login', data={
+            'username': 'routinguser',
+            'password': 'password123',
+        })
+
+        response = self.client.get('/dashboard/projects')
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'tab-projects', response.data)
+
+        response = self.client.get('/profile')
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'Edit User Profile', response.data)
+
+    def test_user_profile_management(self):
+        # Register and login
+        self.client.post('/register', data={
+            'username': 'profileuser',
+            'email': 'profile@example.com',
+            'password': 'password123',
+            'role': 'planner',
+        })
+        self.client.post('/login', data={
+            'username': 'profileuser',
+            'password': 'password123',
+        })
+        
+        # 1. Retrieve profile details
+        response = self.client.get('/api/profile')
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertEqual(data['username'], 'profileuser')
+        self.assertEqual(data['email'], 'profile@example.com')
+        self.assertEqual(data['role'], 'planner')
+        
+        # 2. Update profile details
+        response = self.client.put('/api/profile', json={
+            'username': 'updateduser',
+            'email': 'newprofile@example.com',
+            'password': 'newpassword123'
+        })
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertEqual(data['username'], 'updateduser')
+        self.assertEqual(data['email'], 'newprofile@example.com')
+        
+        # 3. Verify changes persist via login
+        self.client.get('/logout')
+        response = self.client.post('/login', data={
+            'username': 'updateduser',
+            'password': 'newpassword123',
+        }, follow_redirects=True)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'Welcome, updateduser', response.data)
+
+
 
 
 if __name__ == '__main__':

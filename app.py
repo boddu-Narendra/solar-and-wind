@@ -526,6 +526,134 @@ def projects():
 # REST API ENDPOINTS
 # ==============================================================================
 
+def build_dashboard_summary(user_id):
+    projects = Project.query.filter_by(owner_id=user_id).all()
+    project_ids = [project.id for project in projects]
+    sites = Site.query.filter(Site.project_id.in_(project_ids)).all()
+
+    suitability_summary = {
+        'average_overall_score': 0.0,
+        'category_breakdown': {},
+        'top_sites': []
+    }
+
+    forecast_summary = {
+        'total_generation_mwh': 0.0,
+        'average_solar_capacity_factor': 0.0,
+        'average_wind_capacity_factor': 0.0,
+        'top_revenue_site': None
+    }
+
+    if sites:
+        scored_sites = []
+        solar_cf_values = []
+        wind_cf_values = []
+        total_generation = 0.0
+        top_revenue = None
+
+        for site in sites:
+            suit = site.suitability_analysis
+            if suit:
+                scored_sites.append({
+                    'id': site.id,
+                    'name': site.name,
+                    'score': float(suit.overall_score),
+                    'category': suit.category
+                })
+                suitability_summary['category_breakdown'][suit.category] = suitability_summary['category_breakdown'].get(suit.category, 0) + 1
+
+            for forecast in site.energy_forecasts:
+                if forecast.technology == 'solar':
+                    solar_cf_values.append(float(forecast.capacity_factor))
+                elif forecast.technology == 'wind':
+                    wind_cf_values.append(float(forecast.capacity_factor))
+                total_generation += float(forecast.annual_generation)
+
+                if not top_revenue or forecast.revenue_est > top_revenue['revenue_est']:
+                    top_revenue = {
+                        'site_name': site.name,
+                        'technology': forecast.technology,
+                        'revenue_est': float(forecast.revenue_est)
+                    }
+
+        suitability_summary['average_overall_score'] = round(sum(item['score'] for item in scored_sites) / len(scored_sites), 1) if scored_sites else 0.0
+        suitability_summary['top_sites'] = sorted(scored_sites, key=lambda item: item['score'], reverse=True)[:3]
+        forecast_summary['total_generation_mwh'] = round(total_generation, 1)
+        forecast_summary['average_solar_capacity_factor'] = round(sum(solar_cf_values) / len(solar_cf_values), 1) if solar_cf_values else 0.0
+        forecast_summary['average_wind_capacity_factor'] = round(sum(wind_cf_values) / len(wind_cf_values), 1) if wind_cf_values else 0.0
+        forecast_summary['top_revenue_site'] = top_revenue
+
+    optimization_recommendations = []
+    ranked_sites = sorted(suitability_summary['top_sites'], key=lambda item: item['score'], reverse=True)
+    for site in ranked_sites:
+        optimization_recommendations.append({
+            'site_name': site['name'],
+            'category': site['category'],
+            'score': site['score']
+        })
+
+    return {
+        'project_count': len(projects),
+        'site_count': len(sites),
+        'suitability_summary': suitability_summary,
+        'forecast_summary': forecast_summary,
+        'optimization_recommendations': optimization_recommendations
+    }
+
+
+@app.route('/api/dashboard/summary')
+def api_dashboard_summary():
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+
+    return jsonify(build_dashboard_summary(session['user_id']))
+
+
+@app.route('/api/profile', methods=['GET', 'PUT'])
+def api_profile():
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+        
+    user = User.query.get(session['user_id'])
+    if not user:
+        return jsonify({'error': 'User not found'}), 404
+        
+    if request.method == 'GET':
+        return jsonify({
+            'username': user.username,
+            'email': user.email,
+            'role': user.role
+        })
+        
+    if request.method == 'PUT':
+        data = request.get_json()
+        new_username = data.get('username')
+        new_email = data.get('email')
+        new_password = data.get('password')
+        
+        # Check duplicate username
+        if new_username and new_username != user.username:
+            existing = User.query.filter_by(username=new_username).first()
+            if existing:
+                return jsonify({'error': 'Username already taken'}), 400
+            user.username = new_username
+            session['username'] = new_username
+            
+        # Check duplicate email
+        if new_email and new_email != user.email:
+            existing = User.query.filter_by(email=new_email).first()
+            if existing:
+                return jsonify({'error': 'Email already registered'}), 400
+            user.email = new_email
+            
+        # Update password if provided
+        if new_password and len(new_password) > 0:
+            user.set_password(new_password)
+            
+        db.session.commit()
+        return jsonify({'message': 'Profile updated successfully', 'username': user.username, 'email': user.email})
+
+
 @app.route('/api/projects', methods=['GET', 'POST'])
 def api_projects():
     if 'user_id' not in session:
@@ -599,6 +727,259 @@ def api_project_detail(project_id):
             'category': s.suitability_analysis.category if s.suitability_analysis else 'Pending',
             'overall_score': s.suitability_analysis.overall_score if s.suitability_analysis else 0
         } for s in sites]
+    })
+
+
+@app.route('/api/projects/<int:project_id>/optimize', methods=['GET', 'POST'])
+def api_project_optimize(project_id):
+    if 'user_id' not in session:
+        return jsonify({'error': 'Unauthorized'}), 401
+        
+    project = Project.query.filter_by(id=project_id, owner_id=session['user_id']).first()
+    if not project:
+        return jsonify({'error': 'Project not found'}), 404
+        
+    # Get parameters
+    if request.method == 'POST':
+        data = request.get_json() or {}
+    else:
+        data = request.args or {}
+        
+    target_capacity_mw = float(data.get('target_capacity_mw', 50.0))
+    discount_rate = float(data.get('discount_rate', 8.0))
+    tariff = float(data.get('tariff', 0.08)) # $/kWh
+    storage_capacity_mwh = float(data.get('storage_capacity_mwh', 10.0))
+    
+    sites = Site.query.filter_by(project_id=project_id).all()
+    if not sites:
+        return jsonify({'error': 'No sites found for this project. Please register sites first.'}), 400
+        
+    results = []
+    total_possible_capacity_mw = 0.0
+    
+    for site in sites:
+        env = site.environmental_data
+        suit = site.suitability_analysis
+        if not env or not suit:
+            continue
+            
+        forecasts = {f.technology: f for f in site.energy_forecasts}
+        solar_cf = forecasts['solar'].capacity_factor if 'solar' in forecasts else 15.0
+        wind_cf = forecasts['wind'].capacity_factor if 'wind' in forecasts else 20.0
+        
+        # Tech choice correlation
+        corr = -0.5
+        try:
+            solar_seasonal = json.loads(forecasts['solar'].seasonal_data_json) if 'solar' in forecasts else [0.0]*12
+            wind_seasonal = json.loads(forecasts['wind'].seasonal_data_json) if 'wind' in forecasts else [0.0]*12
+            if len(solar_seasonal) == 12 and len(wind_seasonal) == 12:
+                corr = float(np.corrcoef(solar_seasonal, wind_seasonal)[0, 1])
+        except:
+            pass
+            
+        # Select best technology
+        solar_score = solar_cf * 1.5
+        wind_score = wind_cf * 1.0
+        
+        if (solar_cf > 14.0 and wind_cf > 22.0) or (corr < -0.15 and solar_cf > 10.0 and wind_cf > 15.0):
+            tech_choice = 'hybrid'
+            site_capacity_mw = site.land_area * 0.55
+            cf = 0.6 * solar_cf + 0.4 * wind_cf
+            capex_per_mw = 1200000.0
+        elif solar_score >= wind_score:
+            tech_choice = 'solar'
+            site_capacity_mw = site.land_area * 0.5
+            cf = solar_cf
+            capex_per_mw = 1000000.0
+        else:
+            tech_choice = 'wind'
+            site_capacity_mw = site.land_area * 0.35
+            cf = wind_cf
+            capex_per_mw = 1400000.0
+            
+        total_possible_capacity_mw += site_capacity_mw
+        
+        # Initial CapEx (without storage)
+        capex = site_capacity_mw * capex_per_mw
+        annual_generation = site_capacity_mw * 8760 * (cf / 100.0)
+        revenue = annual_generation * tariff * 1000.0 # MWh * 1000 * tariff = $
+        opex = capex * 0.018
+        net_revenue = revenue - opex
+        
+        # NPV over 25 years
+        npv = -capex
+        for t in range(1, 26):
+            npv += net_revenue / ((1 + discount_rate / 100.0) ** t)
+            
+        # IRR calculation
+        irr = 0.0
+        if net_revenue > 0:
+            low = -0.99
+            high = 2.0
+            for _ in range(50):
+                mid = (low + high) / 2.0
+                val = -capex
+                for t in range(1, 26):
+                    val += net_revenue / ((1 + mid) ** t)
+                if val > 0:
+                    low = mid
+                else:
+                    high = mid
+            irr = low * 100.0
+            
+        payback = capex / net_revenue if net_revenue > 0 else 99.0
+        
+        irr_norm = min(max(irr, 0) / 20.0, 1.0) * 100.0
+        ranking_score = 0.5 * suit.overall_score + 0.5 * irr_norm
+        
+        results.append({
+            'site_id': site.id,
+            'site_name': site.name,
+            'tech_choice': tech_choice,
+            'capacity_mw': site_capacity_mw,
+            'cf': cf,
+            'capex': capex,
+            'annual_generation': annual_generation,
+            'revenue': revenue,
+            'opex': opex,
+            'net_revenue': net_revenue,
+            'npv': npv,
+            'irr': irr,
+            'payback': payback,
+            'ranking_score': ranking_score,
+            'suitability_score': suit.overall_score,
+            'suitability_category': suit.category,
+            'land_area': site.land_area
+        })
+        
+    # Rank sites by score descending
+    results.sort(key=lambda x: x['ranking_score'], reverse=True)
+    
+    # Selection algorithm to meet target capacity
+    selected_sites = []
+    accumulated_capacity_mw = 0.0
+    
+    for res in results:
+        if accumulated_capacity_mw < target_capacity_mw:
+            selected_sites.append(res)
+            accumulated_capacity_mw += res['capacity_mw']
+            
+    # Pro-rate battery storage to selected sites
+    total_selected_capacity_mw = sum(s['capacity_mw'] for s in selected_sites)
+    
+    for s in selected_sites:
+        if total_selected_capacity_mw > 0:
+            s_storage = storage_capacity_mwh * (s['capacity_mw'] / total_selected_capacity_mw)
+        else:
+            s_storage = 0.0
+            
+        s['allocated_storage_mwh'] = s_storage
+        storage_capex = s_storage * 350000.0 # $350k per MWh
+        
+        # Update Capex and financial calculations
+        s['capex'] += storage_capex
+        s['opex'] = s['capex'] * 0.018
+        s['net_revenue'] = s['revenue'] - s['opex']
+        
+        # Recalculate NPV & IRR with storage
+        npv = -s['capex']
+        for t in range(1, 26):
+            npv += s['net_revenue'] / ((1 + discount_rate / 100.0) ** t)
+        s['npv'] = npv
+        
+        irr = 0.0
+        if s['net_revenue'] > 0:
+            low = -0.99
+            high = 2.0
+            for _ in range(50):
+                mid = (low + high) / 2.0
+                val = -s['capex']
+                for t in range(1, 26):
+                    val += s['net_revenue'] / ((1 + mid) ** t)
+                if val > 0:
+                    low = mid
+                else:
+                    high = mid
+            irr = low * 100.0
+        s['irr'] = irr
+        s['payback'] = s['capex'] / s['net_revenue'] if s['net_revenue'] > 0 else 99.0
+        
+    # Totals
+    total_capex = sum(s['capex'] for s in selected_sites)
+    total_revenue = sum(s['revenue'] for s in selected_sites)
+    total_npv = sum(s['npv'] for s in selected_sites)
+    avg_irr = float(np.mean([s['irr'] for s in selected_sites])) if selected_sites else 0.0
+    total_generation = sum(s['annual_generation'] for s in selected_sites)
+    avg_payback = total_capex / (total_revenue - (total_capex * 0.018)) if total_capex > 0 and (total_revenue - (total_capex * 0.018)) > 0 else 0.0
+    
+    # Phased expansion plan mapping
+    phases = []
+    if len(selected_sites) >= 1:
+        phases.append({
+            'phase': 'Phase 1: Foundation',
+            'sites': [selected_sites[0]['site_name']],
+            'capacity_mw': selected_sites[0]['capacity_mw'],
+            'capex': selected_sites[0]['capex'],
+            'timeline': 'Months 0 - 12'
+        })
+    if len(selected_sites) >= 2:
+        phase2_sites = selected_sites[1:3]
+        phases.append({
+            'phase': 'Phase 2: Expansion',
+            'sites': [s['site_name'] for s in phase2_sites],
+            'capacity_mw': sum(s['capacity_mw'] for s in phase2_sites),
+            'capex': sum(s['capex'] for s in phase2_sites),
+            'timeline': 'Months 12 - 24'
+        })
+    if len(selected_sites) > 3:
+        phase3_sites = selected_sites[3:]
+        phases.append({
+            'phase': 'Phase 3: Integration',
+            'sites': [s['site_name'] for s in phase3_sites],
+            'capacity_mw': sum(s['capacity_mw'] for s in phase3_sites),
+            'capex': sum(s['capex'] for s in phase3_sites),
+            'timeline': 'Months 24 - 36'
+        })
+        
+    # Strategic text recommendation
+    if selected_sites:
+        top_site = selected_sites[0]
+        recs = f"Based on our multi-factor optimization engine, we recommend a total deployment of **{total_selected_capacity_mw:.1f} MW** across **{len(selected_sites)} selected sites** out of {len(sites)} evaluated, with an estimated initial investment of **${total_capex:,.0f}**.\n\n"
+        recs += f"**Site '{top_site['site_name']}'** is ranked as the #1 priority due to its outstanding suitability score ({top_site['suitability_score']:.1f}%) and projected IRR ({top_site['irr']:.1f}%). "
+        
+        techs_count = {}
+        for s in selected_sites:
+            techs_count[s['tech_choice']] = techs_count.get(s['tech_choice'], 0) + 1
+            
+        tech_summary = ", ".join([f"{count} {tech}" for tech, count in techs_count.items()])
+        recs += f"The optimized technology configuration is: **{tech_summary}**. "
+        
+        if 'hybrid' in techs_count:
+            recs += "Hybrid systems were chosen for their capability to utilize complementary seasonal profiles (summer solar & winter wind) and maintain stable grid output. "
+            
+        if storage_capacity_mwh > 0:
+            recs += f"We have pro-rated **{storage_capacity_mwh:.1f} MWh** of battery storage capacity among the selected sites to smooth generation curves. "
+            
+        recs += f"\nThe overall project portfolio yields a strong Net Present Value (NPV) of **${total_npv:,.2f}** with an average IRR of **{avg_irr:.1f}%** and a payback period of **{avg_payback:.1f} years**."
+    else:
+        recs = "No sites could be selected. Please ensure sites are registered and have complete suitability data."
+        
+    return jsonify({
+        'summary': {
+            'total_capex': total_capex,
+            'total_revenue': total_revenue,
+            'total_npv': total_npv,
+            'avg_irr': avg_irr,
+            'total_generation': total_generation,
+            'avg_payback': avg_payback,
+            'target_capacity_mw': target_capacity_mw,
+            'actual_capacity_mw': total_selected_capacity_mw,
+            'storage_capacity_mwh': storage_capacity_mwh,
+            'recommendations': recs
+        },
+        'ranked_sites': results,
+        'selected_sites': selected_sites,
+        'phases': phases
     })
 
 
@@ -1131,13 +1512,29 @@ def api_export_site_report(site_id):
 # ==============================================================================
 
 @app.route('/dashboard')
-def dashboard():
+@app.route('/dashboard/<tab_name>')
+def dashboard(tab_name='overview'):
     if 'user_id' not in session:
         return redirect(url_for('login'))
-        
+
     username = session.get('username', 'User')
     role = session.get('role', 'planner')
-    
+    valid_tabs = {'overview', 'projects', 'gis', 'predictions', 'suitability', 'optimization', 'investment', 'alerts', 'reports', 'admin'}
+    active_tab = tab_name if tab_name in valid_tabs else 'overview'
+    tab_titles = {
+        'overview': 'Overview Dashboard',
+        'projects': 'Projects & Sites Console',
+        'gis': 'GIS Analytics Console',
+        'predictions': 'Resource Forecast Console',
+        'suitability': 'Suitability Scoring Console',
+        'optimization': 'Optimization Console',
+        'investment': 'Financial Analysis Console',
+        'alerts': 'Alerts & Notifications Console',
+        'reports': 'Reports Export Console',
+        'admin': 'System Admin Console',
+    }
+    tab_title = tab_titles.get(active_tab, 'Overview Dashboard')
+
     # SPA index page
     return render_template_string('''
     <!DOCTYPE html>
@@ -1528,21 +1925,34 @@ def dashboard():
         <div class="sidebar">
             <a href="/dashboard" style="text-decoration: none;"><div class="brand">🌞🌬️ RENEWABLE INTEL</div></a>
             <div class="nav-menu">
-                <a class="nav-item active" onclick="switchTab('overview')">📊 Overview</a>
-                <a class="nav-item" onclick="switchTab('projects')">📁 Projects & Sites</a>
-                <a class="nav-item" onclick="switchTab('gis')">🗺️ GIS Analytics</a>
-                <a class="nav-item" onclick="switchTab('predictions')">⚡ Resource Forecast</a>
-                <a class="nav-item" onclick="switchTab('suitability')">🎯 Suitability Scoring</a>
-                <a class="nav-item" onclick="switchTab('investment')">💵 Financial Analysis</a>
-                <a class="nav-item" onclick="switchTab('alerts')">🔔 Notifications</a>
-                <a class="nav-item" onclick="switchTab('reports')">📄 Reports Export</a>
+                <a class="nav-item{% if active_tab == 'overview' %} active{% endif %}" href="/dashboard/overview" onclick="event.preventDefault(); if (typeof window.switchTab === 'function') { window.switchTab('overview'); } else { window.location.href = '/dashboard/overview'; }">📊 Overview</a>
+                <a class="nav-item{% if active_tab == 'projects' %} active{% endif %}" href="/dashboard/projects" onclick="event.preventDefault(); if (typeof window.switchTab === 'function') { window.switchTab('projects'); } else { window.location.href = '/dashboard/projects'; }">📁 Projects & Sites</a>
+                
+                {% if role == 'analyst' %}
+                <a class="nav-item{% if active_tab == 'gis' %} active{% endif %}" href="/dashboard/gis" onclick="event.preventDefault(); if (typeof window.switchTab === 'function') { window.switchTab('gis'); } else { window.location.href = '/dashboard/gis'; }">🗺️ GIS Analytics</a>
+                {% endif %}
+                
+                {% if role == 'planner' or role == 'analyst' %}
+                <a class="nav-item{% if active_tab == 'predictions' %} active{% endif %}" href="/dashboard/predictions" onclick="event.preventDefault(); if (typeof window.switchTab === 'function') { window.switchTab('predictions'); } else { window.location.href = '/dashboard/predictions'; }">⚡ Resource Forecast</a>
+                <a class="nav-item{% if active_tab == 'suitability' %} active{% endif %}" href="/dashboard/suitability" onclick="event.preventDefault(); if (typeof window.switchTab === 'function') { window.switchTab('suitability'); } else { window.location.href = '/dashboard/suitability'; }">🎯 Suitability Scoring</a>
+                {% endif %}
+                
+                {% if role == 'planner' or role == 'manager' %}
+                <a class="nav-item{% if active_tab == 'optimization' %} active{% endif %}" href="/dashboard/optimization" onclick="event.preventDefault(); if (typeof window.switchTab === 'function') { window.switchTab('optimization'); } else { window.location.href = '/dashboard/optimization'; }">🚀 Optimization</a>
+                <a class="nav-item{% if active_tab == 'investment' %} active{% endif %}" href="/dashboard/investment" onclick="event.preventDefault(); if (typeof window.switchTab === 'function') { window.switchTab('investment'); } else { window.location.href = '/dashboard/investment'; }">💵 Financial Analysis</a>
+                {% endif %}
+                
+                <a class="nav-item{% if active_tab == 'alerts' %} active{% endif %}" href="/dashboard/alerts" onclick="event.preventDefault(); if (typeof window.switchTab === 'function') { window.switchTab('alerts'); } else { window.location.href = '/dashboard/alerts'; }">🔔 Notifications</a>
+                <a class="nav-item{% if active_tab == 'reports' %} active{% endif %}" href="/dashboard/reports" onclick="event.preventDefault(); if (typeof window.switchTab === 'function') { window.switchTab('reports'); } else { window.location.href = '/dashboard/reports'; }">📄 Reports Export</a>
+                
                 {% if role == 'admin' %}
-                <a class="nav-item" onclick="switchTab('admin')">⚙️ System Admin</a>
+                <a class="nav-item{% if active_tab == 'admin' %} active{% endif %}" href="/dashboard/admin" onclick="event.preventDefault(); if (typeof window.switchTab === 'function') { window.switchTab('admin'); } else { window.location.href = '/dashboard/admin'; }">⚙️ System Admin</a>
                 {% endif %}
             </div>
             <div class="user-profile">
-                <div class="username">Welcome, {{ username }}</div>
+                <div class="username" id="sidebar-username">Welcome, {{ username }}</div>
                 <div class="user-role">{{ role }}</div>
+                <a href="/profile" style="color: var(--accent-cyan); font-size: 0.8rem; text-decoration: none; display: block; margin-top: 6px; cursor: pointer;">✏️ Edit Profile</a>
                 <a href="/logout" style="color: var(--muted); font-size: 0.8rem; text-decoration: none; display: inline-block; margin-top: 6px;">Sign Out →</a>
             </div>
         </div>
@@ -1552,11 +1962,11 @@ def dashboard():
             <!-- TOP BAR -->
             <div class="top-bar">
                 <div class="page-title">
-                    <h2 id="current-tab-title">Overview Dashboard</h2>
+                    <h2 id="current-tab-title">{{ tab_title }}</h2>
                 </div>
                 <div class="top-actions">
                     <span class="badge-role">{{ role }} view</span>
-                    <div class="bell-container" onclick="switchTab('alerts')">
+                    <div class="bell-container" onclick="window.switchTab('alerts')">
                         <span class="bell-icon">🔔</span>
                         <span class="bell-badge" id="unread-alert-count">0</span>
                     </div>
@@ -1564,7 +1974,7 @@ def dashboard():
             </div>
             
             <!-- OVERVIEW TAB -->
-            <div id="tab-overview" class="tab-content active">
+            <div id="tab-overview" class="tab-content{% if active_tab == 'overview' %} active{% endif %}">
                 <div class="dashboard-grid">
                     <div class="stats-card">
                         <div class="stats-label">Total Projects</div>
@@ -1615,7 +2025,7 @@ def dashboard():
             </div>
             
             <!-- PROJECTS TAB -->
-            <div id="tab-projects" class="tab-content">
+            <div id="tab-projects" class="tab-content{% if active_tab == 'projects' %} active{% endif %}">
                 <div style="display: grid; grid-template-columns: 320px 1fr; gap: 24px; align-items: start;">
                     <!-- LEFT COLUMN -->
                     <div style="display: flex; flex-direction: column; gap: 24px;">
@@ -1685,7 +2095,7 @@ def dashboard():
             </div>
             
             <!-- GIS MAP TAB -->
-            <div id="tab-gis" class="tab-content">
+            <div id="tab-gis" class="tab-content{% if active_tab == 'gis' %} active{% endif %}">
                 <div style="display: grid; grid-template-columns: 1fr 340px; gap: 24px; height: calc(100vh - 160px);">
                     <div class="glass-card" style="padding: 0; position: relative; height: 100%;">
                         <div id="gis-interactive-map" style="height: 100%; border-radius: 20px;"></div>
@@ -1723,7 +2133,7 @@ def dashboard():
             </div>
             
             <!-- PREDICTIONS TAB -->
-            <div id="tab-predictions" class="tab-content">
+            <div id="tab-predictions" class="tab-content{% if active_tab == 'predictions' %} active{% endif %}">
                 <div class="glass-card">
                     <div style="display: flex; gap: 16px; align-items: center; margin-bottom: 12px;">
                         <h3 style="margin: 0;">Analyze Potential for Site:</h3>
@@ -1783,7 +2193,7 @@ def dashboard():
             </div>
             
             <!-- SUITABILITY SCORING TAB -->
-            <div id="tab-suitability" class="tab-content">
+            <div id="tab-suitability" class="tab-content{% if active_tab == 'suitability' %} active{% endif %}">
                 <div class="glass-card">
                     <div style="display: flex; gap: 16px; align-items: center;">
                         <h3 style="margin: 0;">Analyze Suitability for Site:</h3>
@@ -1878,7 +2288,7 @@ def dashboard():
             </div>
             
             <!-- FINANCIAL ANALYSIS TAB -->
-            <div id="tab-investment" class="tab-content">
+            <div id="tab-investment" class="tab-content{% if active_tab == 'investment' %} active{% endif %}">
                 <div class="glass-card">
                     <div style="display: flex; gap: 16px; align-items: center;">
                         <h3 style="margin: 0;">Analyze Financials for Site:</h3>
@@ -1944,8 +2354,151 @@ def dashboard():
                 </div>
             </div>
             
+            <!-- OPTIMIZATION TAB -->
+            <div id="tab-optimization" class="tab-content{% if active_tab == 'optimization' %} active{% endif %}">
+                <div class="glass-card">
+                    <div style="display: flex; gap: 24px; align-items: center; flex-wrap: wrap;">
+                        <div style="display: flex; gap: 12px; align-items: center;">
+                            <h3 style="margin: 0; white-space: nowrap;">Optimize Project:</h3>
+                            <select id="optimize-project-selector" style="width: 250px; margin:0;" onchange="loadProjectOptimization()">
+                                <!-- dynamic content -->
+                            </select>
+                        </div>
+                    </div>
+                </div>
+                
+                <div id="optimization-analytics-container" style="display: none; grid-template-columns: 360px 1fr; gap: 24px; align-items: start;">
+                    <!-- LEFT COLUMN: INPUT PARAMETERS -->
+                    <div class="glass-card">
+                        <div class="card-header">
+                            <h3>Optimization Parameters</h3>
+                        </div>
+                        <p class="muted" style="font-size:0.85rem; margin-top:-10px;">Adjust settings to run the multi-factor deployment planner.</p>
+                        
+                        <div style="margin-top: 20px; display: flex; flex-direction: column; gap: 15px;">
+                            <div class="slider-group">
+                                <div class="slider-label">
+                                    <span>Target Portfolio Capacity</span>
+                                    <span class="weight-val" id="val-opt-target">50 MW</span>
+                                </div>
+                                <input type="range" id="slider-opt-target" min="5" max="300" value="50" oninput="document.getElementById('val-opt-target').innerText = this.value + ' MW'">
+                            </div>
+                            
+                            <div class="slider-group">
+                                <div class="slider-label">
+                                    <span>Discount Rate (25-Yr NPV)</span>
+                                    <span class="weight-val" id="val-opt-discount">8.0%</span>
+                                </div>
+                                <input type="range" id="slider-opt-discount" min="10" max="200" value="80" oninput="document.getElementById('val-opt-discount').innerText = (this.value / 10.0).toFixed(1) + '%'">
+                            </div>
+                            
+                            <div class="slider-group">
+                                <div class="slider-label">
+                                    <span>Power Purchase Tariff</span>
+                                    <span class="weight-val" id="val-opt-tariff">$0.08 / kWh</span>
+                                </div>
+                                <input type="range" id="slider-opt-tariff" min="2" max="25" value="8" oninput="document.getElementById('val-opt-tariff').innerText = '$' + (this.value / 100.0).toFixed(2) + ' / kWh'">
+                            </div>
+                            
+                            <div class="slider-group">
+                                <div class="slider-label">
+                                    <span>Battery Storage Capacity</span>
+                                    <span class="weight-val" id="val-opt-storage">10 MWh</span>
+                                </div>
+                                <input type="range" id="slider-opt-storage" min="0" max="100" value="10" oninput="document.getElementById('val-opt-storage').innerText = this.value + ' MWh'">
+                            </div>
+                            
+                            <button id="run-optimization-btn" onclick="runOptimization()" style="margin-top: 10px; width: 100%; padding: 12px; background: linear-gradient(90deg, var(--accent-green), var(--accent-cyan)); border: none; font-weight: 700; border-radius: 8px; cursor: pointer; color: white;">🚀 Run Deployment Planner</button>
+                        </div>
+                    </div>
+                    
+                    <!-- RIGHT COLUMN: RESULTS -->
+                    <div style="display: flex; flex-direction: column; gap: 24px; width: 100%;">
+                        <!-- TOP METRIC CARDS -->
+                        <div class="dashboard-grid" style="grid-template-columns: repeat(4, 1fr); margin:0;">
+                            <div class="stats-card">
+                                <div class="stats-label">Portfolio CapEx</div>
+                                <div class="stats-val" id="opt-metric-capex" style="font-size: 1.5rem;">$0</div>
+                            </div>
+                            <div class="stats-card">
+                                <div class="stats-label">Projected NPV</div>
+                                <div class="stats-val" id="opt-metric-npv" style="font-size: 1.5rem; color: var(--accent-green);">$0</div>
+                            </div>
+                            <div class="stats-card">
+                                <div class="stats-label">Average IRR</div>
+                                <div class="stats-val" id="opt-metric-irr" style="font-size: 1.5rem; color: var(--accent-cyan);">0.0%</div>
+                            </div>
+                            <div class="stats-card">
+                                <div class="stats-label">Payback Period</div>
+                                <div class="stats-val" id="opt-metric-payback" style="font-size: 1.5rem; color: var(--accent-gold);">0.0 Yrs</div>
+                            </div>
+                        </div>
+                        
+                        <!-- TABULAR SITES RANKING -->
+                        <div class="glass-card">
+                            <div class="card-header">
+                                <h3>Optimized Deployment Configuration</h3>
+                            </div>
+                            <div style="overflow-x: auto; margin-top: 10px;">
+                                <table id="optimization-sites-table" style="width: 100%; text-align: left; border-collapse: collapse;">
+                                    <thead>
+                                        <tr style="border-bottom: 1px solid var(--border); color: var(--muted); font-size:0.85rem;">
+                                            <th style="padding: 10px;">Rank</th>
+                                            <th style="padding: 10px;">Site Name</th>
+                                            <th style="padding: 10px;">Tech Selection</th>
+                                            <th style="padding: 10px;">Allocated MW</th>
+                                            <th style="padding: 10px;">Pro-rated Storage</th>
+                                            <th style="padding: 10px;">Estimated Capex</th>
+                                            <th style="padding: 10px;">IRR</th>
+                                            <th style="padding: 10px;">Status</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        <!-- dynamic content -->
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                        
+                        <!-- EXPANSION TIMELINE AND REC -->
+                        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 24px;">
+                            <div class="glass-card">
+                                <div class="card-header">
+                                    <h3>Phased Expansion Timeline</h3>
+                                </div>
+                                <div id="optimization-phased-plan" style="margin-top: 12px; display: flex; flex-direction: column; gap: 14px;">
+                                    <!-- dynamic timeline content -->
+                                </div>
+                            </div>
+                            <div class="glass-card">
+                                <div class="card-header">
+                                    <h3>Strategic Investment Recommendation</h3>
+                                </div>
+                                <div id="optimization-strategic-rec" style="font-size: 0.9rem; line-height: 1.6; margin-top: 12px; color: var(--muted);">
+                                    <!-- dynamic text recommendations -->
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- VISUAL CHART -->
+                        <div class="glass-card">
+                            <div class="card-header">
+                                <h3>Phase-wise Capital Allocation & Portfolio Cumulative NPV</h3>
+                            </div>
+                            <div style="height: 280px; position: relative;">
+                                <canvas id="optimization-chart"></canvas>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                
+                <div id="optimization-empty" class="glass-card" style="text-align: center; padding: 60px 10px; color: var(--muted);">
+                    🚀 Please select a project above to run deployment optimization.
+                </div>
+            </div>
+            
             <!-- ALERTS TAB -->
-            <div id="tab-alerts" class="tab-content">
+            <div id="tab-alerts" class="tab-content{% if active_tab == 'alerts' %} active{% endif %}">
                 <div class="glass-card">
                     <div class="card-header">
                         <h3>Site Alerts & Notifications Dashboard</h3>
@@ -1975,7 +2528,7 @@ def dashboard():
             </div>
             
             <!-- REPORTS TAB -->
-            <div id="tab-reports" class="tab-content">
+            <div id="tab-reports" class="tab-content{% if active_tab == 'reports' %} active{% endif %}">
                 <div class="glass-card">
                     <div style="display: flex; gap: 16px; align-items: center; margin-bottom: 15px;">
                         <h3 style="margin: 0;">Export Assessment for Site:</h3>
@@ -1997,7 +2550,7 @@ def dashboard():
             </div>
             
             <!-- SYSTEM ADMIN TAB -->
-            <div id="tab-admin" class="tab-content">
+            <div id="tab-admin" class="tab-content{% if active_tab == 'admin' %} active{% endif %}">
                 <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 24px;">
                     <!-- LEFT COLUMN -->
                     <div style="display:flex; flex-direction:column; gap:24px;">
@@ -2065,6 +2618,34 @@ def dashboard():
                         </div>
                     </div>
                 </div>
+            </div>
+        </div>
+        
+        <!-- EDIT PROFILE MODAL -->
+        <div id="edit-profile-modal" style="display: none; position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0,0,0,0.6); backdrop-filter: blur(8px); z-index: 1000; align-items: center; justify-content: center;">
+            <div class="glass-card" style="width: 400px; max-width: 90%; background: var(--panel-solid);">
+                <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 12px; margin-bottom: 18px;">
+                    <h3 style="margin: 0;">Edit User Profile</h3>
+                    <span onclick="closeEditProfileModal()" style="font-size: 1.5rem; cursor: pointer; color: var(--muted);">&times;</span>
+                </div>
+                
+                <form id="edit-profile-form" onsubmit="updateProfile(event)">
+                    <div>
+                        <label style="font-size: 0.8rem; color: var(--muted); display: block; margin-bottom: 4px;">Username</label>
+                        <input id="profile-username" placeholder="New username" style="width:100%; padding:10px; margin-bottom:12px;" required>
+                    </div>
+                    <div>
+                        <label style="font-size: 0.8rem; color: var(--muted); display: block; margin-bottom: 4px;">Email Address</label>
+                        <input id="profile-email" type="email" placeholder="New email" style="width:100%; padding:10px; margin-bottom:12px;" required>
+                    </div>
+                    <div>
+                        <label style="font-size: 0.8rem; color: var(--muted); display: block; margin-bottom: 4px;">New Password (leave blank to keep current)</label>
+                        <input id="profile-password" type="password" placeholder="New password" style="width:100%; padding:10px; margin-bottom:12px;">
+                    </div>
+                    <div style="margin-top: 15px;">
+                        <button type="submit" style="width: 100%; padding: 12px; background: linear-gradient(90deg, var(--accent-green), var(--accent-cyan)); border: none; font-weight: 700; border-radius: 8px; cursor: pointer; color: white;">Save Profile Changes</button>
+                    </div>
+                </form>
             </div>
         </div>
         
@@ -2144,58 +2725,67 @@ def dashboard():
             let windChart = null;
             let radarChart = null;
             let cashflowChart = null;
+            let optimizationChart = null;
             
             // Map Layers reference
             let gisHeatmapLayer = null;
             let gisInfraLinesLayer = null;
             
             // Initialization
+            window.switchTab = function(tabId) {
+                const safeTab = (tabId || 'overview').toLowerCase();
+                const titleEl = document.getElementById('current-tab-title');
+                if (titleEl) {
+                    titleEl.innerText = safeTab.charAt(0).toUpperCase() + safeTab.slice(1) + ' Console';
+                }
+                document.querySelectorAll('.sidebar .nav-item').forEach(el => el.classList.remove('active'));
+                document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
+                const navItems = Array.from(document.querySelectorAll('.sidebar .nav-menu .nav-item'));
+                const matchedNavItem = navItems.find(el => {
+                    const href = el.getAttribute('href') || '';
+                    const onc = el.getAttribute('onclick') || '';
+                    return href.includes('/dashboard/' + safeTab) || onc.includes(safeTab);
+                });
+                if (matchedNavItem) matchedNavItem.classList.add('active');
+                const tabEl = document.getElementById('tab-' + safeTab);
+                if (tabEl) tabEl.classList.add('active');
+                if (window.history && window.history.replaceState) {
+                    window.history.replaceState({}, '', '/dashboard/' + safeTab);
+                }
+                currentTab = safeTab;
+                if (safeTab === 'overview') {
+                    setTimeout(() => { if (overviewMap) overviewMap.invalidateSize(); }, 200);
+                } else if (safeTab === 'gis') {
+                    initGISMap();
+                } else if (safeTab === 'predictions') {
+                    populateSiteSelectors('predictions-site-selector');
+                } else if (safeTab === 'suitability') {
+                    populateSiteSelectors('suitability-site-selector');
+                } else if (safeTab === 'investment') {
+                    populateSiteSelectors('investment-site-selector');
+                } else if (safeTab === 'optimization') {
+                    populateProjectSelector('optimize-project-selector');
+                    document.getElementById('optimization-analytics-container').style.display = 'none';
+                    document.getElementById('optimization-empty').style.display = 'block';
+                } else if (safeTab === 'reports') {
+                    populateSiteSelectors('reports-site-selector');
+                } else if (safeTab === 'admin') {
+                    loadAdminMetrics();
+                }
+            };
+
             window.onload = function() {
+                const initialTab = (window.__initialTab && window.__initialTab !== 'dashboard') ? window.__initialTab : (window.location.pathname.split('/').pop() || 'overview');
                 loadProjects();
                 loadStats();
                 loadAlerts();
                 initOverviewMap();
-            };
-            
-            function switchTab(tabId) {
-                // Remove active classes
-                document.querySelectorAll('.sidebar .nav-item').forEach(el => el.classList.remove('active'));
-                document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
-                
-                // Add active classes
-                // Match click or manual call
-                const navItems = Array.from(document.querySelectorAll('.sidebar .nav-menu .nav-item'));
-                const matchedNavItem = navItems.find(el => {
-                    const onc = el.getAttribute('onclick');
-                    return onc && onc.includes(tabId);
-                });
-                if (matchedNavItem) matchedNavItem.classList.add('active');
-                
-                const tabEl = document.getElementById('tab-' + tabId);
-                if (tabEl) tabEl.classList.add('active');
-                
-                currentTab = tabId;
-                
-                // Capitalize title
-                document.getElementById('current-tab-title').innerText = tabId.charAt(0).toUpperCase() + tabId.slice(1) + ' Console';
-                
-                // Trigger map sizing fixes or tab-specific loading
-                if (tabId === 'overview') {
-                    setTimeout(() => { overviewMap.invalidateSize(); }, 200);
-                } else if (tabId === 'gis') {
-                    initGISMap();
-                } else if (tabId === 'predictions') {
-                    populateSiteSelectors('predictions-site-selector');
-                } else if (tabId === 'suitability') {
-                    populateSiteSelectors('suitability-site-selector');
-                } else if (tabId === 'investment') {
-                    populateSiteSelectors('investment-site-selector');
-                } else if (tabId === 'reports') {
-                    populateSiteSelectors('reports-site-selector');
-                } else if (tabId === 'admin') {
-                    loadAdminMetrics();
+                if (initialTab !== 'dashboard' && initialTab !== 'overview') {
+                    window.switchTab(initialTab);
+                } else {
+                    window.switchTab('overview');
                 }
-            }
+            };
             
             // stats loader
             function loadStats() {
@@ -2293,20 +2883,31 @@ def dashboard():
             
             function createProject(e) {
                 e.preventDefault();
-                const name = document.getElementById('new-proj-name').value;
-                const region = document.getElementById('new-proj-region').value;
-                const description = document.getElementById('new-proj-desc').value;
+                const name = document.getElementById('new-proj-name').value.trim();
+                const region = document.getElementById('new-proj-region').value.trim();
+                const description = document.getElementById('new-proj-desc').value.trim();
+                if (!name || !region || !description) {
+                    alert('Please complete all project fields.');
+                    return;
+                }
                 
                 fetch('/api/projects', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ name, region, description })
                 })
-                .then(res => res.json())
-                .then(data => {
+                .then(async res => {
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                        throw new Error(data.error || 'Unable to create project');
+                    }
                     document.getElementById('create-project-form').reset();
                     selectedProjectId = data.id;
-                    loadProjects();
+                    await loadProjects();
+                    window.switchTab('projects');
+                })
+                .catch(err => {
+                    alert(err.message || 'Unable to create project');
                 });
             }
             
@@ -2367,6 +2968,45 @@ def dashboard():
                 .then(res => res.json())
                 .then(() => {
                     loadProjects();
+                });
+            }
+            
+            // USER PROFILE EDIT FUNCTIONS
+            function openEditProfileModal() {
+                fetch('/api/profile')
+                    .then(res => res.json())
+                    .then(data => {
+                        document.getElementById('profile-username').value = data.username;
+                        document.getElementById('profile-email').value = data.email;
+                        document.getElementById('profile-password').value = '';
+                        document.getElementById('edit-profile-modal').style.display = 'flex';
+                    });
+            }
+            
+            function closeEditProfileModal() {
+                document.getElementById('edit-profile-modal').style.display = 'none';
+            }
+            
+            function updateProfile(e) {
+                e.preventDefault();
+                const username = document.getElementById('profile-username').value;
+                const email = document.getElementById('profile-email').value;
+                const password = document.getElementById('profile-password').value;
+                
+                fetch('/api/profile', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username, email, password })
+                })
+                .then(res => res.json())
+                .then(data => {
+                    if (data.error) {
+                        alert(data.error);
+                        return;
+                    }
+                    document.getElementById('sidebar-username').innerText = `Welcome, ${data.username}`;
+                    closeEditProfileModal();
+                    alert('Profile updated successfully!');
                 });
             }
             
@@ -2447,6 +3087,214 @@ def dashboard():
                             loadStats();
                         });
                 }
+            }
+            
+            // Project dropdown populator for optimization tab
+            function populateProjectSelector(selectorId) {
+                const sel = document.getElementById(selectorId);
+                sel.innerHTML = '<option value="">-- Select Active Project --</option>';
+                
+                fetch('/api/projects')
+                    .then(res => res.json())
+                    .then(projs => {
+                        projs.forEach(p => {
+                            const opt = document.createElement('option');
+                            opt.value = p.id;
+                            opt.innerText = `${p.name} (${p.region})`;
+                            sel.appendChild(opt);
+                        });
+                        
+                        if (selectedProjectId) {
+                            sel.value = selectedProjectId;
+                        }
+                    });
+            }
+            
+            function loadProjectOptimization() {
+                selectedProjectId = document.getElementById('optimize-project-selector').value;
+                if (!selectedProjectId) {
+                    document.getElementById('optimization-analytics-container').style.display = 'none';
+                    document.getElementById('optimization-empty').style.display = 'block';
+                    return;
+                }
+                document.getElementById('optimization-analytics-container').style.display = 'grid';
+                document.getElementById('optimization-empty').style.display = 'none';
+                runOptimization();
+            }
+            
+            function runOptimization() {
+                if (!selectedProjectId) return;
+                
+                const target_capacity_mw = parseFloat(document.getElementById('slider-opt-target').value);
+                const discount_rate = parseFloat(document.getElementById('slider-opt-discount').value) / 10.0;
+                const tariff = parseFloat(document.getElementById('slider-opt-tariff').value) / 100.0;
+                const storage_capacity_mwh = parseFloat(document.getElementById('slider-opt-storage').value);
+                
+                fetch(`/api/projects/${selectedProjectId}/optimize`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        target_capacity_mw,
+                        discount_rate,
+                        tariff,
+                        storage_capacity_mwh
+                    })
+                })
+                .then(res => res.json())
+                .then(data => {
+                    if (data.error) {
+                        alert(data.error);
+                        return;
+                    }
+                    
+                    // Render metric totals
+                    document.getElementById('opt-metric-capex').innerText = '$' + data.summary.total_capex.toLocaleString(undefined, {maximumFractionDigits: 0});
+                    document.getElementById('opt-metric-npv').innerText = '$' + data.summary.total_npv.toLocaleString(undefined, {maximumFractionDigits: 0});
+                    document.getElementById('opt-metric-irr').innerText = data.summary.avg_irr.toFixed(1) + '%';
+                    document.getElementById('opt-metric-payback').innerText = data.summary.avg_payback.toFixed(1) + ' Yrs';
+                    
+                    // Render ranked sites table
+                    const tbody = document.getElementById('optimization-sites-table').querySelector('tbody');
+                    tbody.innerHTML = '';
+                    
+                    data.ranked_sites.forEach((site, index) => {
+                        const isSelected = data.selected_sites.some(s => s.site_id === site.site_id);
+                        const statusBadge = isSelected 
+                            ? `<span class="badge-role" style="background:rgba(16,185,129,0.12); color:var(--accent-green); border:1px solid var(--accent-green);">Selected</span>`
+                            : `<span class="badge-role" style="background:rgba(239,68,68,0.12); color:var(--accent-pink); border:1px solid var(--accent-pink);">Excluded</span>`;
+                            
+                        const row = document.createElement('tr');
+                        row.style.borderBottom = '1px solid var(--border)';
+                        if (isSelected) {
+                            row.style.background = 'rgba(255, 255, 255, 0.02)';
+                        }
+                        
+                        const allocatedStorage = isSelected ? (site.allocated_storage_mwh ? site.allocated_storage_mwh.toFixed(1) + ' MWh' : '0.0 MWh') : '—';
+                        const currentCapex = isSelected ? site.capex : site.capacity_mw * (site.tech_choice === 'solar' ? 1000000.0 : site.tech_choice === 'wind' ? 1400000.0 : 1200000.0);
+                        
+                        row.innerHTML = `
+                            <td style="padding:10px; font-weight:700;">#${index + 1}</td>
+                            <td style="padding:10px;"><strong>${site.site_name}</strong></td>
+                            <td style="padding:10px; text-transform:capitalize;">${site.tech_choice}</td>
+                            <td style="padding:10px;">${site.capacity_mw.toFixed(1)} MW</td>
+                            <td style="padding:10px;">${allocatedStorage}</td>
+                            <td style="padding:10px;">$${currentCapex.toLocaleString(undefined, {maximumFractionDigits: 0})}</td>
+                            <td style="padding:10px;">${site.irr.toFixed(1)}%</td>
+                            <td style="padding:10px;">${statusBadge}</td>
+                        `;
+                        tbody.appendChild(row);
+                    });
+                    
+                    // Render phased expansion timeline
+                    const timelineContainer = document.getElementById('optimization-phased-plan');
+                    timelineContainer.innerHTML = '';
+                    
+                    if (data.phases.length === 0) {
+                        timelineContainer.innerHTML = '<div class="muted" style="text-align:center; padding: 20px;">No phases planned. Add sites to start planning.</div>';
+                    } else {
+                        data.phases.forEach((phase, index) => {
+                            const div = document.createElement('div');
+                            div.className = 'glass-card';
+                            div.style.margin = '0';
+                            div.style.padding = '12px 16px';
+                            div.style.background = 'rgba(255,255,255,0.03)';
+                            div.style.borderLeft = `4px solid ${index === 0 ? 'var(--accent-green)' : index === 1 ? 'var(--accent-cyan)' : 'var(--accent-gold)'}`;
+                            
+                            div.innerHTML = `
+                                <div style="display:flex; justify-content:space-between; font-weight:700; font-size:0.95rem;">
+                                    <span style="color:var(--text);">${phase.phase}</span>
+                                    <span style="color:var(--accent-cyan); font-family:\'Space Grotesk\', sans-serif;">${phase.timeline}</span>
+                                </div>
+                                <div style="font-size:0.85rem; color:var(--muted); margin-top:6px;">
+                                    Sites: <strong>${phase.sites.join(', ')}</strong> | Capacity: <strong>${phase.capacity_mw.toFixed(1)} MW</strong>
+                                </div>
+                                <div style="font-size:0.85rem; color:var(--muted); margin-top:2px;">
+                                    Phase Capital: <strong>$${phase.capex.toLocaleString(undefined, {maximumFractionDigits:0})}</strong>
+                                </div>
+                            `;
+                            timelineContainer.appendChild(div);
+                        });
+                    }
+                    
+                    // Render strategic recommendation markdown
+                    const recContainer = document.getElementById('optimization-strategic-rec');
+                    let recHtml = data.summary.recommendations
+                        .replace(/\\n\\n/g, '<br><br>')
+                        .replace(/\\*\\*(.*?)\\*\\*/g, '<strong>$1</strong>');
+                    recContainer.innerHTML = `<div style="background: rgba(255, 255, 255, 0.02); padding: 15px; border-radius: 8px; border: 1px solid var(--border);">${recHtml}</div>`;
+                    
+                    // Render Phase chart
+                    const phaseLabels = data.phases.map(p => p.phase.split(':')[0]);
+                    const phaseCapex = data.phases.map(p => p.capex);
+                    
+                    let cumulativeNpv = 0;
+                    const phaseNpv = data.phases.map(p => {
+                        const totalPhaseCapex = data.summary.total_capex;
+                        const proportion = totalPhaseCapex > 0 ? p.capex / totalPhaseCapex : 0;
+                        cumulativeNpv += data.summary.total_npv * proportion;
+                        return cumulativeNpv;
+                    });
+                    
+                    renderOptimizationChart(phaseLabels, phaseCapex, phaseNpv);
+                });
+            }
+            
+            function renderOptimizationChart(labels, capexData, npvData) {
+                if (optimizationChart) optimizationChart.destroy();
+                
+                const ctx = document.getElementById('optimization-chart').getContext('2d');
+                optimizationChart = new Chart(ctx, {
+                    type: 'bar',
+                    data: {
+                        labels: labels,
+                        datasets: [
+                            {
+                                label: 'Phase Capital Deployment ($)',
+                                data: capexData,
+                                backgroundColor: 'rgba(6, 182, 212, 0.65)',
+                                borderColor: 'var(--accent-cyan)',
+                                borderWidth: 1.5,
+                                yAxisID: 'y'
+                            },
+                            {
+                                label: 'Cumulative Portfolio NPV ($)',
+                                data: npvData,
+                                type: 'line',
+                                borderColor: 'var(--accent-green)',
+                                backgroundColor: 'rgba(16, 185, 129, 0.15)',
+                                fill: false,
+                                borderWidth: 2.5,
+                                yAxisID: 'y1'
+                            }
+                        ]
+                    },
+                    options: {
+                        responsive: true,
+                        maintainAspectRatio: false,
+                        plugins: { legend: { labels: { color: '#f8fafc' } } },
+                        scales: {
+                            y: {
+                                type: 'linear',
+                                display: true,
+                                position: 'left',
+                                grid: { color: 'rgba(255,255,255,0.06)' },
+                                ticks: { color: '#94a3b8' },
+                                title: { display: true, text: 'Capital Spend ($)', color: '#f8fafc' }
+                            },
+                            y1: {
+                                type: 'linear',
+                                display: true,
+                                position: 'right',
+                                grid: { drawOnChartArea: false },
+                                ticks: { color: '#94a3b8' },
+                                title: { display: true, text: 'Net Present Value ($)', color: '#f8fafc' }
+                            },
+                            x: {
+                                ticks: { color: '#94a3b8' }
+                            }
+                        }
+                    }
+                });
             }
             
             // Site dropdown populator for prediction tabs
@@ -2876,7 +3724,7 @@ def dashboard():
                 let capKw = capMw * 1000;
                 let capCost = capKw * costPerKw;
                 let annualMwh = forecast.annual_generation;
-                let revenue = annualMwh * 1000 * tariff; # kWh conversion
+                let revenue = annualMwh * 1000 * tariff; // kWh conversion
                 let payback = capCost / revenue;
                 
                 document.getElementById('invest-total-cap').innerText = '$' + capCost.toLocaleString(undefined, {maximumFractionDigits: 0});
@@ -3014,7 +3862,7 @@ def dashboard():
             
             function exportSitesCSV() {
                 // Download client-side generated CSV of compared projects/sites
-                let csv = 'Project,Site,Latitude,Longitude,Ownership,Elevation(m),Slope(deg),Solar Irradiance(kWh/m2/day),Wind Speed(m/s),Overall Suitability Score,Category\n';
+                let csv = 'Project,Site,Latitude,Longitude,Ownership,Elevation(m),Slope(deg),Solar Irradiance(kWh/m2/day),Wind Speed(m/s),Overall Suitability Score,Category\\n';
                 
                 fetch('/api/projects')
                     .then(res => res.json())
@@ -3027,7 +3875,7 @@ def dashboard():
                                     fetch(`/api/sites/${s.id}`)
                                         .then(r => r.json())
                                         .then(full => {
-                                            csv += `"${d.name}","${full.name}",${full.latitude},${full.longitude},"${full.land_ownership}",${full.elevation.toFixed(1)},${full.environmental.land_slope.toFixed(1)},${full.environmental.solar_irradiance.toFixed(2)},${full.environmental.wind_speed.toFixed(2)},${full.suitability.overall_score.toFixed(1)},"${full.suitability.category}"\n`;
+                                            csv += `"${d.name}","${full.name}",${full.latitude},${full.longitude},"${full.land_ownership}",${full.elevation.toFixed(1)},${full.environmental.land_slope.toFixed(1)},${full.environmental.solar_irradiance.toFixed(2)},${full.environmental.wind_speed.toFixed(2)},${full.suitability.overall_score.toFixed(1)},"${full.suitability.category}"\\n`;
                                         });
                                 });
                             });
@@ -3047,7 +3895,71 @@ def dashboard():
         </script>
     </body>
     </html>
-    ''', username=username, role=role)
+    ''', username=username, role=role, active_tab=active_tab, tab_title=tab_title)
+
+@app.route('/profile')
+def profile_page():
+    if 'user_id' not in session:
+        return redirect(url_for('login'))
+
+    return render_template_string('''
+    <!doctype html>
+    <html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Profile Settings</title>
+        <style>
+            body { margin: 0; font-family: Arial, sans-serif; background: linear-gradient(135deg, #07111f, #10213a); color: #f8fafc; min-height: 100vh; display: grid; place-items: center; }
+            .card { width: min(460px, 92vw); background: rgba(16,28,46,0.95); border: 1px solid rgba(255,255,255,0.12); border-radius: 20px; padding: 28px; box-shadow: 0 12px 35px rgba(0,0,0,0.28); }
+            input, button { width: 100%; padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.12); margin-top: 10px; font-size: 1rem; }
+            input { background: #0d1729; color: #f8fafc; }
+            button { background: linear-gradient(90deg, #22c55e, #38bdf8); color: #04131f; font-weight: 700; cursor: pointer; border: none; }
+            a { color: #38bdf8; text-decoration: none; }
+        </style>
+    </head>
+    <body>
+        <div class="card">
+            <h2>Edit User Profile</h2>
+            <p style="color: #94a3b8;">Update your account details or password.</p>
+            <form id="profile-form" onsubmit="updateProfile(event)">
+                <input id="profile-username" placeholder="Username" required>
+                <input id="profile-email" type="email" placeholder="Email" required>
+                <input id="profile-password" type="password" placeholder="New password (optional)">
+                <button type="submit">Save Changes</button>
+            </form>
+            <p style="margin-top: 14px;"><a href="/dashboard">Back to dashboard</a></p>
+        </div>
+        <script>
+            fetch('/api/profile')
+                .then(res => res.json())
+                .then(data => {
+                    document.getElementById('profile-username').value = data.username;
+                    document.getElementById('profile-email').value = data.email;
+                });
+
+            function updateProfile(e) {
+                e.preventDefault();
+                const payload = {
+                    username: document.getElementById('profile-username').value,
+                    email: document.getElementById('profile-email').value,
+                    password: document.getElementById('profile-password').value
+                };
+                fetch('/api/profile', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+                    .then(res => res.json())
+                    .then(data => {
+                        if (data.error) {
+                            alert(data.error);
+                        } else {
+                            alert('Profile updated successfully!');
+                            window.location.href = '/dashboard';
+                        }
+                    });
+            }
+        </script>
+    </body>
+    </html>
+    ''')
 
 # ==============================================================================
 # MAIN EXECUTOR
